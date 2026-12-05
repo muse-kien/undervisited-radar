@@ -1,52 +1,45 @@
-// Station Kestrel-14 — the two-pass pipeline: barometer first, then
-// per-game forecasts conditioned on it, then regime-aware selection.
-import type { Forecast, RegimeInfo, Snapshot, Weights } from "./types.ts";
-import { applyRetention, computeFeatures } from "./features.ts";
-import { platformBarometer } from "./regime.ts";
-import { project } from "./forecast.ts";
-import { select, type Selection } from "./select.ts";
+// Station Kestrel-14 — the two-pass pipeline.
+//
+// Pass 1 reads the whole snapshot: features for every game, the
+// established-cohort barometer, and cohort-relative retention scores.
+// Pass 2 forecasts each eligible game, routes the week through the
+// empty-list detector, classifies the regime, and cuts the final list
+// at the exact expected-score optimum.
+
+import { applyRetentionZ, computeFeatures } from "./features.ts";
+import { forecastGame } from "./forecast.ts";
+import { readBarometer } from "./regime.ts";
+import { classifyRegime, cutList, decideEmpty, rankCandidates } from "./select.ts";
+import type { Barometer, Forecast, RegimeName, Snapshot, Weights } from "./types.ts";
 import { WEIGHTS } from "./weights.ts";
 
 export interface Solution {
   rankedIds: string[];
-  regime: RegimeInfo;
-  forecasts: Forecast[];
-  selection: Selection;
-  eSum: number;
+  baro: Barometer;
+  regime: RegimeName;
+  forecasts: Forecast[]; // eligible games only, in candidate order
+  empty: boolean;
 }
 
-export function solve(snapshot: Snapshot, w: Weights = WEIGHTS): Solution {
-  const features = snapshot.games.map(computeFeatures);
-  applyRetention(features, w);
-  const bar = platformBarometer(features, w);
+export function solveDetailed(snapshot: Snapshot, W: Weights = WEIGHTS): Solution {
+  const feats = snapshot.games.map(computeFeatures);
+  const baro = readBarometer(feats, W);
 
-  const forecasts: Forecast[] = [];
-  for (const f of features) {
-    if (f.eligible) forecasts.push(project(f, bar.gPlat, bar.R, w));
-  }
+  const eligible = feats.filter((f) => f.visits < 25000);
+  applyRetentionZ(eligible, W.wFav, W.wSess);
 
-  let eSum = 0;
-  let p1 = 0;
-  for (const fc of forecasts) {
-    eSum += fc.p;
-    if (fc.p > p1) p1 = fc.p;
-  }
+  const forecasts = eligible.map((f) => forecastGame(f, baro, W));
+  const ranked = rankCandidates(forecasts);
 
-  let regime = bar as RegimeInfo;
-  if (
-    bar.R >= w.tViral ||
-    (bar.gEstMed >= 0.015 && bar.shareEstUp >= 0.65) ||
-    eSum >= w.eSumViral
-  ) {
-    regime = { ...bar, regime: "viral" };
-  } else if (bar.R < w.tEmpty || p1 < 0.35) {
-    regime = { ...bar, regime: "empty" };
-  } else if (bar.R < w.tQuiet) {
-    regime = { ...bar, regime: "quiet" };
-  } else {
-    regime = { ...bar, regime: "normal" };
-  }
+  const empty = decideEmpty(ranked, baro, W);
+  let expectedBreakouts = 0;
+  for (const fc of forecasts) expectedBreakouts += fc.p;
+  const regime = classifyRegime(baro, expectedBreakouts, ranked.length ? ranked[0].p : 0, W);
 
-  const selection = select(forecasts, bar.R, regime.regime, w);
-  return { rankedIds: selection.rankedIds, regime, forecasts, selection, eSum };
+  const rankedIds = empty ? [] : cutList(ranked, regime, W);
+  return { rankedIds, baro, regime, forecasts: ranked, empty };
+}
+
+export function solve(snapshot: Snapshot, W: Weights = WEIGHTS): { rankedIds: string[] } {
+  return { rankedIds: solveDetailed(snapshot, W).rankedIds };
 }

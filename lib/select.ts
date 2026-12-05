@@ -1,26 +1,29 @@
-// Station Kestrel-14 — ranking, the empty-list detector, and exact
-// expected-NDCG list cutting via a Poisson-Binomial dynamic program.
-import type { Forecast, RegimeName, Weights } from "./types.ts";
+// Station Kestrel-14 — regime policy, the empty-list detector, and the
+// exact expected-score list cutter.
+//
+// Picking is where this competition is won or lost: on a week where
+// nothing broke out, one wrong pick scores 0 instead of 1; on a quiet
+// week, padding the list dilutes every correct pick. So the list length
+// K is never a heuristic — it maximises the exact expected value of the
+// scoring formula, with the breakout-count distribution computed by a
+// Poisson-Binomial dynamic program over the whole eligible field.
 
-// Rank weights w_i = 1 / log2(i + 1) and their cumulative sums W(n).
-const WMAX = 40;
-const wRank: number[] = [0];
-const WCum: number[] = [0];
-for (let i = 1; i <= WMAX; i++) {
-  wRank.push(1 / Math.log2(i + 1));
-  WCum.push(WCum[i - 1] + wRank[i]);
-}
+import type { Barometer, Forecast, RegimeName, Weights } from "./types.ts";
 
-export function compareForecasts(a: Forecast, b: Forecast): number {
-  if (b.p !== a.p) return b.p - a.p;
-  if (b.mGap !== a.mGap) return b.mGap - a.mGap;
-  if (b.v30Hat !== a.v30Hat) return b.v30Hat - a.v30Hat;
-  return a.f.game.id < b.f.game.id ? -1 : a.f.game.id > b.f.game.id ? 1 : 0;
-}
+// W(n) = sum_{j=1..n} 1/log2(j+1): the score denominator for a week with
+// max(K, B) effective entries. Precomputed past the largest reachable n.
+const W_TABLE: number[] = (() => {
+  const table = [0];
+  let acc = 0;
+  for (let j = 1; j <= 40; j++) {
+    acc += 1 / Math.log2(j + 1);
+    table.push(acc);
+  }
+  return table;
+})();
 
-function logit(x: number): number {
-  const c = Math.max(0.01, Math.min(0.99, x));
-  return Math.log(c / (1 - c));
+function pickWeight(i: number): number {
+  return 1 / Math.log2(i + 1);
 }
 
 function sigmoid(x: number): number {
@@ -32,149 +35,177 @@ function sigmoid(x: number): number {
   return z / (1 + z);
 }
 
-// True when some eligible game is a clear solo breakout: the empty list is
-// vetoed no matter how weak the week looks in aggregate.
-export function soloBreakoutVeto(forecasts: Forecast[], w: Weights): boolean {
-  for (const fc of forecasts) {
-    const f = fc.f;
-    if (fc.mGap < w.mSoloVeto) continue;
-    if (f.spikeScore >= 0.5 || f.fadeFlag) continue;
+function logitOf(p: number): number {
+  const c = p < 0.01 ? 0.01 : p > 0.99 ? 0.99 : p;
+  return Math.log(c / (1 - c));
+}
+
+// Deterministic candidate order: probability, then margin, then
+// projected volume, then id in code-point order. No ties survive.
+export function rankCandidates(forecasts: Forecast[]): Forecast[] {
+  return [...forecasts].sort((x, y) => {
+    if (y.p !== x.p) return y.p - x.p;
+    if (y.mGap !== x.mGap) return y.mGap - x.mGap;
+    if (y.v30Hat !== x.v30Hat) return y.v30Hat - x.v30Hat;
+    return x.feat.id < y.feat.id ? -1 : x.feat.id > y.feat.id ? 1 : 0;
+  });
+}
+
+// The four-way regime read. Viral is checked first because its
+// overrides (barometer surge, or a large expected breakout mass) must
+// win over the raw index; the empty-candidate tier is a routing label
+// for the detector below, not a verdict.
+export function classifyRegime(
+  baro: Barometer,
+  expectedBreakouts: number,
+  topP: number,
+  W: Weights,
+): RegimeName {
+  if (
+    baro.indexR >= W.tViral ||
+    (baro.estMed >= 0.015 && baro.shareUp >= 0.65) ||
+    expectedBreakouts >= 8.5
+  ) {
+    return "viral";
+  }
+  if (baro.indexR < W.tEmpty || topP < 0.35) return "empty-candidate";
+  if (baro.indexR < W.tQuiet) return "quiet";
+  return "normal";
+}
+
+// Decide whether this week gets the empty list. Three layers, in order:
+// a solo-breakout veto that protects quiet weeks with one clear riser,
+// a hard floor for weeks with no credible candidate at all, and a joint
+// macro+micro gate for the genuinely dead weeks.
+export function decideEmpty(ranked: Forecast[], baro: Barometer, W: Weights): boolean {
+  if (ranked.length === 0) return true;
+
+  for (const fc of ranked) {
+    const f = fc.feat;
     const sustained =
-      (f.L >= 6 && f.sustainedDays >= 3) || (f.L >= 3 && f.lastVal >= 0.9 * f.peakVal);
-    if (!sustained) continue;
-    if (f.retentionZ < -0.3) continue;
+      (f.win >= 6 && f.sustainedDays >= 3) || (f.win >= 3 && f.lastVsPeak >= 0.9);
+    if (
+      fc.mGap >= W.mSoloVeto &&
+      f.spikeScore < 0.5 &&
+      !f.fadeFlag &&
+      sustained &&
+      f.retentionZ >= -0.3
+    ) {
+      return false; // veto: a clear solo breakout must not be zeroed
+    }
+  }
+
+  const top = ranked[0];
+  let maxMGap = -Infinity;
+  let eMass = 0;
+  for (let i = 0; i < ranked.length; i++) {
+    if (ranked[i].mGap > maxMGap) maxMGap = ranked[i].mGap;
+    if (i < 5) eMass += ranked[i].p;
+  }
+
+  // Gate A: no candidate anywhere near the gap.
+  if (top.p < W.pFloor && maxMGap < -0.55) return true;
+
+  // Gate B: platform and candidates weak together, and the calibrated
+  // empty-week probability clears its expected-points threshold.
+  const q0 = sigmoid(W.a0 - W.aR * baro.indexR - W.aP1 * logitOf(top.p) - W.aMass * eMass);
+  if (
+    baro.indexR < W.tREmpty &&
+    top.p < W.pSoloVeto &&
+    top.mGap < 0.1 &&
+    eMass < W.eMassEmpty &&
+    q0 >= W.tQ0
+  ) {
     return true;
   }
   return false;
 }
 
-// Distribution of the breakout count among all eligible games other than
-// `self`, convolved with the regime's invisible late-riser PMF.
-// States are counts 0..30. The pool is the top 40 eligible games by
-// probability (floor 0.015), per the exact expected-score derivation.
-function breakoutDist(field: Forecast[], self: Forecast, bInv: number[]): number[] {
-  const CAP = 30;
-  let dp = new Array<number>(CAP + 1).fill(0);
+// Distribution of the breakout count among all eligible games other
+// than `excludeId`, over the strongest part of the field, convolved with
+// the regime's invisible late-riser PMF. States saturate at 30.
+function otherBreakoutDist(
+  ranked: Forecast[],
+  excludeId: string,
+  invPmf: number[],
+): number[] {
+  const MAXM = 30;
+  const field = ranked.filter((fc) => fc.feat.id !== excludeId && fc.p >= 0.015).slice(0, 40);
+  let dp: number[] = new Array(MAXM + 1).fill(0);
   dp[0] = 1;
-  let used = 0;
   for (const fc of field) {
-    if (used >= 40) break;
-    if (fc.p < 0.015) break;
-    used++;
-    if (fc === self) continue;
     const p = fc.p;
-    for (let m = CAP; m >= 1; m--) dp[m] = dp[m] * (1 - p) + dp[m - 1] * p;
-    dp[0] *= 1 - p;
+    const next: number[] = new Array(MAXM + 1).fill(0);
+    for (let m = 0; m <= MAXM; m++) {
+      if (dp[m] === 0) continue;
+      next[m] += dp[m] * (1 - p);
+      next[Math.min(MAXM, m + 1)] += dp[m] * p;
+    }
+    dp = next;
   }
-  const out = new Array<number>(CAP + 1).fill(0);
-  for (let m = 0; m <= CAP; m++) {
+  const out: number[] = new Array(MAXM + 1).fill(0);
+  for (let m = 0; m <= MAXM; m++) {
     if (dp[m] === 0) continue;
-    for (let j = 0; j < bInv.length; j++) {
-      if (bInv[j] === 0) continue;
-      out[Math.min(CAP, m + j)] += dp[m] * bInv[j];
+    for (let k = 0; k < invPmf.length; k++) {
+      if (invPmf[k] === 0) continue;
+      out[Math.min(MAXM, m + k)] += dp[m] * invPmf[k];
     }
   }
   return out;
 }
 
-// Expected score of cutting the candidate list at every length K = 1..M:
-//   E[Score(K)] = sum_{i<=K} w_i * p_i * E_m[ 1 / W(max(K, 1 + m)) ]
-// where m counts breakouts among all games other than candidate i.
-function expectedScores(field: Forecast[], candidates: Forecast[], bInv: number[]): number[] {
-  const M = candidates.length;
-  const dists = candidates.map((c) => breakoutDist(field, c, bInv));
-  const scores: number[] = [];
-  for (let K = 1; K <= M; K++) {
-    let total = 0;
-    for (let i = 0; i < K; i++) {
-      let expect = 0;
-      const dist = dists[i];
-      for (let m = 0; m < dist.length; m++) {
-        if (dist[m] === 0) continue;
-        expect += dist[m] / WCum[Math.min(WMAX, Math.max(K, 1 + m))];
-      }
-      total += wRank[i + 1] * candidates[i].p * expect;
-    }
-    scores.push(total);
-  }
-  return scores;
-}
-
-export interface Selection {
-  rankedIds: string[];
-  regime: RegimeName;
-  kStar: number;
-  expected: number[];
-  emptyReason: string | null;
-}
-
-// Decide the final list. `forecasts` is every eligible game's forecast and
-// `regime` the classified week type; "empty" means the detector must rule
-// before any picking happens.
-export function select(
-  forecasts: Forecast[],
-  R: number,
+// Choose K* maximising the exact expected score, then apply the regime
+// guardrails: viral weeks never under-pick, normal and quiet weeks
+// never carry a pick below their probability floor.
+export function cutList(
+  ranked: Forecast[],
   regime: RegimeName,
-  w: Weights,
-): Selection {
-  const ranked = [...forecasts].sort(compareForecasts);
-  const candidates = ranked.slice(0, 10);
-  const M = candidates.length;
-  const p1 = M > 0 ? ranked[0].p : 0;
-  const maxMGap = forecasts.reduce((s, fc) => Math.max(s, fc.mGap), -Infinity);
-  const eMass = ranked.slice(0, 5).reduce((s, fc) => s + fc.p, 0);
+  W: Weights,
+): string[] {
+  const pool = ranked.slice(0, 10);
+  const M = pool.length;
+  if (M === 0) return [];
 
-  const vetoed = soloBreakoutVeto(forecasts, w);
+  const invPmf =
+    regime === "viral" ? W.invViral : regime === "normal" ? W.invNormal : W.invQuiet;
 
-  if (!vetoed) {
-    // Gate A: hard zero-candidate floor, any regime.
-    if (M === 0 || (p1 < w.pFloor && maxMGap < -0.55)) {
-      return { rankedIds: [], regime, kStar: 0, expected: [], emptyReason: "gateA" };
-    }
-    // Gate B: joint macro + micro empty-week rule, quiet/empty weeks only.
-    if (regime === "quiet" || regime === "empty") {
-      const q0 = sigmoid(w.a0 - w.aR * R - w.aP1 * logit(p1) - w.aMass * eMass);
-      const mGap1 = M > 0 ? ranked[0].mGap : -Infinity;
-      if (
-        R < w.tREmpty &&
-        p1 < w.pSoloVeto &&
-        mGap1 < 0.1 &&
-        eMass < w.eMassEmpty &&
-        q0 >= w.tQ0
-      ) {
-        return { rankedIds: [], regime, kStar: 0, expected: [], emptyReason: "gateB" };
+  // For each pool position, the expected reciprocal denominator given
+  // that this pick breaks out: A_i(K) = sum_m P(B_-i = m) / W(max(K, 1+m)).
+  const dists = pool.map((fc) => otherBreakoutDist(ranked, fc.feat.id, invPmf));
+  const aVal: number[][] = pool.map((fc, i) => {
+    const row: number[] = new Array(M + 1).fill(0);
+    for (let K = 1; K <= M; K++) {
+      let acc = 0;
+      for (let m = 0; m < dists[i].length; m++) {
+        if (dists[i][m] === 0) continue;
+        acc += dists[i][m] / W_TABLE[Math.max(K, 1 + m)];
       }
+      row[K] = acc;
     }
-  }
+    return row;
+  });
 
-  const policy: RegimeName = regime === "empty" ? "quiet" : regime;
-  const bInv =
-    policy === "viral" ? w.bInvViral : policy === "normal" ? w.bInvNormal : w.bInvQuiet;
-  const expected = expectedScores(ranked, candidates, bInv);
-  let kStar = 1;
-  let best = -Infinity;
+  let bestK = 1;
+  let bestScore = -Infinity;
   for (let K = 1; K <= M; K++) {
-    if (expected[K - 1] > best) {
-      best = expected[K - 1];
-      kStar = K;
+    let expected = 0;
+    for (let i = 0; i < K; i++) expected += pickWeight(i + 1) * pool[i].p * aVal[i][K];
+    if (expected > bestScore) {
+      bestScore = expected;
+      bestK = K;
     }
   }
 
-  // Regime guardrails on the cut.
-  if (policy === "viral") {
-    const strong = candidates.filter((fc) => fc.p >= w.floorViral).length;
-    kStar = Math.max(kStar, Math.min(M, strong));
-  } else {
-    const floor = policy === "normal" ? w.floorNormal : w.floorQuiet;
-    while (kStar > 1 && candidates[kStar - 1].p < floor) kStar--;
+  let k = bestK;
+  if (regime === "viral") {
+    let strong = 0;
+    for (const fc of pool) if (fc.p >= 0.06) strong++;
+    k = Math.max(k, Math.min(M, strong));
+  } else if (regime === "normal") {
+    while (k > 1 && pool[k - 1].p < 0.14) k--;
+  } else if (regime === "quiet" || regime === "empty-candidate") {
+    while (k > 1 && pool[k - 1].p < 0.2) k--;
   }
-  if (M >= 1 && kStar < 1) kStar = 1;
 
-  return {
-    rankedIds: candidates.slice(0, kStar).map((fc) => fc.f.game.id),
-    regime,
-    kStar,
-    expected,
-    emptyReason: null,
-  };
+  return pool.slice(0, k).map((fc) => fc.feat.id);
 }
